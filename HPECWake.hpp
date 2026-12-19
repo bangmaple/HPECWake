@@ -24,6 +24,14 @@
  * and above hpecwake_minpct (default 20 %, from BAT0._BST/_BIX), in a dark wake, it asks for sleep
  * (receivePowerNotification(kIOPMSleepNow), the same demand sleep as the Apple menu). Off: boot-arg
  * -hpecnoresleep, or sudo sysctl debug.hpecwake.resleep=0. Logs one "HPECWake: ecwake" line per EC wake.
+ *
+ * 1.2.1 (2026-12-16, kext audit) (a) EC queries this driver drains itself (pre-sleep drain and the wake drain run
+ * QR_EC on the raw ports) never reach ACPI, so their _Qxx method never ran: an AC plug/unplug during or just before
+ * sleep lost _Q06 (AC Notify + UDTS/TM06 SW-SMI, the GPU-clamp/RAPL path) and battery steps lost _Q09. After the
+ * wake, once ACPI is back (wake timer), each distinct drained 0x06/0x09 is now run as EC0._Q06/_Q09, once.
+ * Off: -hpecnoqreplay. (b) the sleep action waits (bounded, 250 ms) for a running wake-timer action
+ * (ACPI _LID/_BST evaluation) before it drives the EC ports, so the raw-port drain cannot interleave with an ACPI EC
+ * transaction of our own timer. Off: -hpecnosleepgate.
  */
 #pragma once
 #include <IOKit/IOService.h>
@@ -84,6 +92,11 @@ public:
     bool fResleepOn = true;
     int fMinPct = 20;
     const char *resleepWhy() const { return fResleepWhy; }
+    bool qReplayOn() const { return fQReplayOn; }
+    bool sleepGateOn() const { return fSleepGateOn; }
+    unsigned qReplays() const { return fQReplays; }
+    unsigned sleepGateMiss() const { return fSleepGateMiss; }
+    const char *qReplayText() const { return fQReplayTxt; }
     unsigned resleeps() const { return fResleeps; }
     unsigned cycles() const { return fCycles; }
     int notifyTotal(int i) const { return (i >= 0 && i < kNCount) ? (int)fNotifyTotal[i] : 0; }
@@ -104,6 +117,12 @@ private:
     IOACPIPlatformDevice *fAcpi = nullptr, *fLid = nullptr;
     IOWorkLoop *fWL = nullptr;
     IOTimerEventSource *fTimer = nullptr;
+    bool fQReplayOn = true, fSleepGateOn = true;
+    unsigned fQReplays = 0, fSleepGateMiss = 0;
+    char fQReplayTxt[48] = "(none)";
+    void replayDrainedQueries();
+    void timerBody();
+    volatile bool fTimerBusy = false;
     bool fArmed = false, fGpeFired = false, fPromoted = false, fPreTimedOut = false, fWakeTimedOut = false;
     uint8_t fPreQ[kMaxQ] = {}, fWakeQ[kMaxQ] = {};
     uint32_t fPreN = 0, fWakeN = 0, fCycles = 0, fPromotions = 0, fDarkStays = 0, fChecks = 0;
