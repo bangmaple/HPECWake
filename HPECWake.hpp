@@ -75,7 +75,11 @@ private:
     IOACPIPlatformDevice *findNamed(const char *name);
     void attachNotifiers();
     void resleepPoll();
-    bool batteryPercent(int *pct, int *acOnline);
+    bool batteryPercent(int *pct, int *acOnline, uint64_t *remOut = nullptr, uint64_t *fullOut = nullptr);
+    /* 1.2.3: opt-in battery trip point (hpecbtp=N): BAT0._BTP(remaining - N % of full) while asleep, _BTP(0) after */
+    static IOReturn pmHandler(void *target, void *ref, UInt32 msg, IOService *prov, void *arg, vm_size_t sz);
+    IONotifier *fPmNotifier = nullptr;
+    int fBtpPct = 0; uint32_t fBtpSet = 0, fBtpSets = 0, fBtpErr = 0; IOReturn fBtpRc = 0;
     void logCycle();
     IONotifier *fNotif[kNCount] = {};
     IOACPIPlatformDevice *fNub[kNCount] = {};
@@ -140,5 +144,7 @@ private:
     char fBusySnap[4][200] = {};
 public:
     static uint32_t busyScan(char *out, size_t sz);
+    void btpStatus(char *b, size_t sz) const {
+        snprintf(b, sz, "btp %d%% active %u mWh sets %u errors %u last rc 0x%x", fBtpPct, fBtpSet, fBtpSets, fBtpErr, (unsigned)fBtpRc); }
     const char *busySnap(int i) const { return (i >= 0 && i < 4) ? fBusySnap[i] : ""; }
 };
