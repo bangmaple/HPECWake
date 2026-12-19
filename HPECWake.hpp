@@ -44,6 +44,7 @@ class HPECWake : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn powerButtonState(void *param1);   /* 1.2.4: IOResources "IOPlatformPowerButtonState" */
     void free() override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                   void *p1, void *p2, void *p3, void *p4) override;
@@ -144,6 +145,7 @@ private:
     char fBusySnap[4][200] = {};
 public:
     static uint32_t busyScan(char *out, size_t sz);
+    void buttonsScan(char *out, size_t sz);   /* 1.2.3d1: debug.hpecwake.buttons (power key diagnosis) */
     void btpStatus(char *b, size_t sz) const {
         snprintf(b, sz, "btp %d%% active %u mWh sets %u errors %u last rc 0x%x", fBtpPct, fBtpSet, fBtpSets, fBtpErr, (unsigned)fBtpRc); }
     const char *busySnap(int i) const { return (i >= 0 && i < 4) ? fBusySnap[i] : ""; }
