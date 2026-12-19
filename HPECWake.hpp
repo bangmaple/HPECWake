@@ -130,4 +130,15 @@ private:
     int fLidOpen = -1;
     const char *fReason = "(none)";
     char fBuf[160];
+    /* 1.2.2: IOKit busy snapshots during the dark wake (powerd's "PM configd - Wait for Device enumeration" CPU
+     * assertion waits for the registry to go quiet, 45 s timeout, and cancels every earlier sleep request) */
+    static void busyTimerFired(OSObject *owner, IOTimerEventSource *);
+    IOTimerEventSource *fBusyTimer = nullptr;
+    bool fBusyOn = true;
+    uint32_t fBusyStep = 0, fBusyRootMax = 0;
+    uint64_t fBusyWakeMs = 0;
+    char fBusySnap[4][200] = {};
+public:
+    static uint32_t busyScan(char *out, size_t sz);
+    const char *busySnap(int i) const { return (i >= 0 && i < 4) ? fBusySnap[i] : ""; }
 };
