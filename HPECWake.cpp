@@ -10,7 +10,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.1.1"
+#define HPECWAKE_VERSION "1.2.0"
 
 static HPECWake *gSelf = nullptr;
 
@@ -45,11 +45,32 @@ static int hpecwakeReplaySysctl(struct sysctl_oid *oidp, void *, int, struct sys
 
 static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char b[400];
+    char b[640];
     HPECWake *self = gSelf;
-    snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " replays=%u last: %s", self ? self->replayCount() : 0,
-             self ? self->replayText() : "(not started)");
+    if (!self) {
+        snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " (not started)");
+    } else {
+        snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " replays=%u last: %s | resleep %s minpct %d: cycles %u resleeps %u"
+                 " last '%s'; notify totals BAT0 %d AC %d LID %d PWRB %d HIDD %d",
+                 self->replayCount(), self->replayText(), self->fResleepOn ? "on" : "off", self->fMinPct,
+                 self->cycles(), self->resleeps(), self->resleepWhy(), self->notifyTotal(0), self->notifyTotal(1),
+                 self->notifyTotal(2), self->notifyTotal(3), self->notifyTotal(4));
+    }
     return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+
+/* debug.hpecwake.resleep: 1 = battery-only EC wakes go back to sleep (default), 0 = off (log only). Root only. */
+static int hpecwakeResleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    HPECWake *self = gSelf;
+    int v = self ? (self->fResleepOn ? 1 : 0) : -1;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL)
+        return err;
+    if (!self || (v != 0 && v != 1))
+        return EINVAL;
+    self->fResleepOn = (v == 1);
+    return 0;
 }
 
 SYSCTL_NODE(_debug, OID_AUTO, hpecwake, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "HPECWake: EC wake filter + ECRI boot replay");
@@ -57,6 +78,8 @@ SYSCTL_PROC(_debug_hpecwake, OID_AUTO, replay, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             hpecwakeReplaySysctl, "I", "write 1 = ECRI tail, 2 = TM06 (SW-SMI only), 3 = _Q06; read = count");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             hpecwakeStatusSysctl, "A", "last replay result");
+SYSCTL_PROC(_debug_hpecwake, OID_AUTO, resleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            hpecwakeResleepSysctl, "I", "1 = battery-only EC wakes go back to sleep, 0 = off");
 
 IOACPIPlatformDevice *HPECWake::findEc()
 {
@@ -154,6 +177,7 @@ void HPECWake::bootTimerFired(OSObject *owner, IOTimerEventSource *)
 {
     HPECWake *self = OSDynamicCast(HPECWake, owner);
     if (!self) return;
+    self->attachNotifiers();
     self->fBootTries++;
     if (self->runReplay(1) == 1 && self->fBootTries < 15 && self->fBootTimer)
         self->fBootTimer->setTimeoutMS(2000);
@@ -172,6 +196,157 @@ void HPECWake::findLid()
         }
     }
     it->release();
+}
+
+IOACPIPlatformDevice *HPECWake::findNamed(const char *name)
+{
+    IOACPIPlatformDevice *found = nullptr;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(gIOACPIPlane, kIORegistryIterateRecursively);
+    if (!it) return nullptr;
+    while (OSObject *o = it->getNextObject()) {
+        IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+        const char *n = e ? e->getName(gIOACPIPlane) : nullptr;
+        if (n && !strcmp(n, name)) {
+            if (auto *d = OSDynamicCast(IOACPIPlatformDevice, e)) { d->retain(); found = d; break; }
+        }
+    }
+    it->release();
+    return found;
+}
+
+/* ACPI Notify() reaches a device nub as messageClients(kIOACPIMessageDeviceNotification, value), which also goes to
+ * general-interest notifiers. Runs on the ACPI notify thread: only atomics and plain stores here. */
+IOReturn HPECWake::notifyHandler(void *target, void *ref, UInt32 type, IOService *, void *arg, vm_size_t)
+{
+    HPECWake *self = (HPECWake *)target;
+    uint32_t i = (uint32_t)(uintptr_t)ref;
+    if (!self || type != kIOACPIMessageDeviceNotification || i >= kNCount) return kIOReturnSuccess;
+    if (i == kNLid && self->fSelfNotify) return kIOReturnSuccess;   /* our own _LID re-read nudge */
+    self->fNotifyLast[i] = (UInt32)(uintptr_t)arg;
+    if (i == kNBat0 && !(self->fNotifyMask & (1U << kNBat0))) self->fBatMs = uptimeMs();
+    OSBitOrAtomic(1U << i, &self->fNotifyMask);
+    OSIncrementAtomic(&self->fNotifyTotal[i]);
+    return kIOReturnSuccess;
+}
+
+void HPECWake::attachNotifiers()
+{
+    static const char *const names[kNCount] = { "BAT0", "AC", "LID", "PWRB", "HIDD" };
+    static const char *const alt[kNCount] = { "BAT0", "AC__", "LID_", "PWRB", "HIDD" };
+    const OSSymbol *gen = gIOGeneralInterest;
+    if (!gen) return;
+    for (int i = 0; i < kNCount; i++) {
+        if (fNotif[i]) continue;
+        if (!fNub[i]) fNub[i] = findNamed(names[i]);
+        if (!fNub[i]) fNub[i] = findNamed(alt[i]);
+        if (!fNub[i]) continue;
+        fNotif[i] = fNub[i]->registerInterest(gen, &HPECWake::notifyHandler, this, (void *)(uintptr_t)i);
+    }
+    char b[64];
+    snprintf(b, sizeof(b), "BAT0 %d AC %d LID %d PWRB %d HIDD %d", fNotif[0] != nullptr, fNotif[1] != nullptr,
+             fNotif[2] != nullptr, fNotif[3] != nullptr, fNotif[4] != nullptr);
+    setProperty("NotifyListeners", b);
+}
+
+/* Fresh values from ACPI (not the battery driver's cache, which may be stale in a dark wake). */
+bool HPECWake::batteryPercent(int *pct, int *acOnline)
+{
+    *pct = -1; *acOnline = -1;
+    UInt32 psr = 0;
+    if (fNub[kNAc] && fNub[kNAc]->evaluateInteger("_PSR", &psr) == kIOReturnSuccess) *acOnline = psr ? 1 : 0;
+    if (!fNub[kNBat0]) return false;
+    OSObject *bst = nullptr, *bix = nullptr;
+    uint64_t rem = 0, full = 0;
+    bool ok = false;
+    if (fNub[kNBat0]->evaluateObject("_BST", &bst) == kIOReturnSuccess) {
+        OSArray *a = OSDynamicCast(OSArray, bst);
+        OSNumber *n = a && a->getCount() >= 4 ? OSDynamicCast(OSNumber, a->getObject(2)) : nullptr;
+        if (n) { rem = n->unsigned64BitValue(); ok = true; }
+    }
+    if (ok) {
+        ok = false;
+        uint32_t idx = 3;
+        if (fNub[kNBat0]->evaluateObject("_BIX", &bix) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(bix);
+            idx = 2;
+            if (fNub[kNBat0]->evaluateObject("_BIF", &bix) != kIOReturnSuccess) OSSafeReleaseNULL(bix);
+        }
+        OSArray *a = OSDynamicCast(OSArray, bix);
+        OSNumber *n = a && a->getCount() > idx ? OSDynamicCast(OSNumber, a->getObject(idx)) : nullptr;
+        if (n) { full = n->unsigned64BitValue(); ok = true; }
+    }
+    OSSafeReleaseNULL(bst);
+    OSSafeReleaseNULL(bix);
+    if (!ok || !full || full >= 0xFFFFFFFFULL || rem >= 0xFFFFFFFFULL || rem > full + full / 10U) return false;
+    *pct = (int)((rem * 100ULL) / full);
+    return true;
+}
+
+void HPECWake::logCycle()
+{
+    UInt32 m = fNotifyMask;
+    char n[160];
+    snprintf(n, sizeof(n), "BAT0 %s0x%02x AC %s0x%02x LID %s0x%02x PWRB %s0x%02x HIDD %s0x%02x",
+             (m & 1U) ? "" : "-", fNotifyLast[0], (m & 2U) ? "" : "-", fNotifyLast[1], (m & 4U) ? "" : "-",
+             fNotifyLast[2], (m & 8U) ? "" : "-", fNotifyLast[3], (m & 16U) ? "" : "-", fNotifyLast[4]);
+    setProperty("LastWakeNotifies", n);
+    snprintf(fBuf, sizeof(fBuf), "sts %d en %d", (fWakeSts23 & kGpe23Mask) != 0, (fWakeEn23 & kGpe23Mask) != 0);
+    setProperty("LastWakeGpe23", fBuf);
+    IOLog("HPECWake: ecwake #%u slept %llu s, +%llu ms: gpe6e %d gpe23 %s lid %d notify [%s] batt %d%% ac %d -> %s / %s\n",
+          fCycles, (fWakeMs - fSleepMs) / 1000ULL, uptimeMs() - fWakeMs, fGpeFired, fBuf, fLidOpen, n, fPct, fAc,
+          fReason, fResleepWhy);
+}
+
+void HPECWake::resleepPoll()
+{
+    const UInt32 other = (1U << kNAc) | (1U << kNLid) | (1U << kNPwrb) | (1U << kNHidd);
+    uint64_t now = uptimeMs();
+    UInt32 m = fNotifyMask;
+    /* queries this driver drained itself at wake never reach ACPI: judge them by code (0x09 = battery status) */
+    bool qBat = false, qOther = false;
+    for (uint32_t i = 0; i < fWakeN; i++) {
+        if (fWakeQ[i] == kQBattery) qBat = true;
+        else qOther = true;
+    }
+    fPolls++;
+    if (qBat && !(m & (1U << kNBat0))) {
+        m |= 1U << kNBat0;
+        fBatMs = now > 1500ULL ? now - 1500ULL : 0;
+    }
+    if ((m & other) || qOther) {
+        fResleepWhy = "stay: AC/lid/power/hotkey event";
+    } else if (!(m & (1U << kNBat0))) {
+        if (now - fWakeMs < 10000ULL && fTimer) { fTimer->setTimeoutMS(500); return; }
+        fResleepWhy = "stay: no BAT0 notify within 10 s";
+    } else if (now - fBatMs < 1500ULL && fTimer) {
+        fTimer->setTimeoutMS(500);   /* let the battery driver read the new state first */
+        return;
+    } else {
+        UInt32 lid = 1;
+        uint32_t caps = 0xFFFFFFFFU;
+        IOPMrootDomain *pm = getPMRootDomain();
+        if (pm) {
+            OSNumber *c = OSDynamicCast(OSNumber, pm->copyProperty("System Capabilities"));
+            if (c) caps = c->unsigned32BitValue();
+            OSSafeReleaseNULL(c);
+        }
+        bool lidOk = fLid && fLid->evaluateInteger("_LID", &lid) == kIOReturnSuccess;
+        bool batOk = batteryPercent(&fPct, &fAc);
+        if (!lidOk || lid) fResleepWhy = "stay: lid open or unreadable";
+        else if (!pm || caps == 0xFFFFFFFFU || (caps & kIOPMSystemCapabilityGraphics)) fResleepWhy = "stay: not a dark wake";
+        else if (!batOk) fResleepWhy = "stay: battery unreadable";
+        else if (fAc != 0) fResleepWhy = "stay: on AC or AC unknown";
+        else if (fPct < fMinPct) fResleepWhy = "stay: battery below minpct";
+        else if (!fResleepOn) fResleepWhy = "off: would resleep";
+        else {
+            fResleeps++;
+            fResleepWhy = "resleep";
+            pm->receivePowerNotification(kIOPMSleepNow);
+        }
+    }
+    fPhase = 0;
+    logCycle();
+    publish();
 }
 
 bool HPECWake::start(IOService *provider)
@@ -193,12 +368,17 @@ bool HPECWake::start(IOService *provider)
         if (delay > 600) delay = 600;
     }
     if (fBootTimer && delay > 0) fBootTimer->setTimeoutMS((uint32_t)delay * 1000U);
+    { int nr = 0; if (PE_parse_boot_argn("-hpecnoresleep", &nr, sizeof(nr))) fResleepOn = false; }
+    int mp = fMinPct;
+    if (PE_parse_boot_argn("hpecwake_minpct", &mp, sizeof(mp)) && mp >= 5 && mp <= 100) fMinPct = mp;
+    attachNotifiers();
     setProperty("BootReplayDelay", (unsigned long long)delay, 32);
     setProperty("LastReplay", fReplayTxt);
     gSelf = this;
     sysctl_register_oid(&sysctl__debug_hpecwake);
     sysctl_register_oid(&sysctl__debug_hpecwake_replay);
     sysctl_register_oid(&sysctl__debug_hpecwake_status);
+    sysctl_register_oid(&sysctl__debug_hpecwake_resleep);
     setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformWakeAction", (unsigned long long)kWakePriority, 32);
@@ -217,12 +397,14 @@ void HPECWake::stop(IOService *provider)
 {
     if (gSelf == this) {
         sysctl_unregister_oid(&sysctl__debug_hpecwake_status);
+        sysctl_unregister_oid(&sysctl__debug_hpecwake_resleep);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_replay);
         sysctl_unregister_oid(&sysctl__debug_hpecwake);
         gSelf = nullptr;
     }
     if (fWL && fBootTimer) { fBootTimer->cancelTimeout(); fWL->removeEventSource(fBootTimer); }
     if (fWL && fTimer) { fTimer->cancelTimeout(); fWL->removeEventSource(fTimer); }
+    for (int i = 0; i < kNCount; i++) if (fNotif[i]) { fNotif[i]->remove(); fNotif[i] = nullptr; }
     super::stop(provider);
 }
 
@@ -233,6 +415,7 @@ void HPECWake::free()
     OSSafeReleaseNULL(fEc);
     OSSafeReleaseNULL(fWL);
     OSSafeReleaseNULL(fLid);
+    for (int i = 0; i < kNCount; i++) OSSafeReleaseNULL(fNub[i]);
     super::free();
 }
 
@@ -267,6 +450,11 @@ void HPECWake::onSleep()
     }
     fArmed = (type == 7U);   /* S0ix / deep idle */
     if (!fArmed) return;
+    if (fTimer) fTimer->cancelTimeout();
+    fPhase = 0;
+    fNotifyMask = 0; fBatMs = 0; fPct = -1; fAc = -1; fPolls = 0;
+    fResleepWhy = "(pending)";
+    fSleepMs = uptimeMs();
     fPreN = 0; fPreTimedOut = false;
     drain(5000U, fPreQ, &fPreN, &fPreTimedOut);
     /* a query that is still on its way (charger/battery after the display went off) gets 300 ms */
@@ -292,6 +480,8 @@ void HPECWake::onActive()
     if (!fArmed) return;
     fWakeSts = inb(kGpe0Sts6ePort);
     fWakeEn = inb(kGpe0En6ePort);
+    fWakeSts23 = inb(kGpe0Sts23Port);
+    fWakeEn23 = inb(kGpe0En23Port);
 }
 
 void HPECWake::onWake()
@@ -299,6 +489,8 @@ void HPECWake::onWake()
     if (!fArmed) return;
     fArmed = false;
     fCycles++;
+    fWakeMs = uptimeMs();
+    fPhase = 0;
     fGpeFired = (fWakeSts & kGpe6eMask) != 0;
     fWakeN = 0; fWakeTimedOut = false; fPromoted = false; fLidOpen = -1; fChecks = 0;
     fReason = fGpeFired ? "(pending)" : "(not EC)";
@@ -314,7 +506,8 @@ void HPECWake::timerFired(OSObject *owner, IOTimerEventSource *)
 {
     HPECWake *self = OSDynamicCast(HPECWake, owner);
     if (!self) return;
-    if (!self->fGpeFired) { self->publish(); return; }
+    if (self->fPhase == 1) { self->resleepPoll(); return; }
+    if (!self->fGpeFired) { self->fResleepWhy = "stay: not an EC wake"; self->logCycle(); self->publish(); return; }
     self->findLid();
     UInt32 lid = 1;
     bool lidOk = self->fLid && self->fLid->evaluateInteger("_LID", &lid) == kIOReturnSuccess;
@@ -323,14 +516,19 @@ void HPECWake::timerFired(OSObject *owner, IOTimerEventSource *)
     for (uint32_t i = 0; i < self->fWakeN; i++)
         if (self->fWakeQ[i] == kQPower) power = true;
     /* AppleACPIButtons re-reads _LID on this notify, so macOS's clamshell state follows the hardware */
-    if (self->fLid)
+    if (self->fLid) {
+        self->fSelfNotify = true;
         self->fLid->messageClients(kIOACPIMessageDeviceNotification, (void *)(uintptr_t)0x80);
+        self->fSelfNotify = false;
+    }
     if (power || self->fLidOpen == 1) {
         self->fPromoted = true;
         self->fPromotions++;
         self->fReason = power ? "PowerButton" : "LidOpen";
         if (IOPMrootDomain *pm = getPMRootDomain())
             pm->requestUserActive(self, self->fReason);
+        self->fResleepWhy = "stay: promoted";
+        self->logCycle();
     } else if (++self->fChecks < 3) {
         /* the lid switch can lag the EC event: look twice more, 150 ms apart */
         if (self->fTimer) self->fTimer->setTimeoutMS(150);
@@ -338,6 +536,8 @@ void HPECWake::timerFired(OSObject *owner, IOTimerEventSource *)
     } else {
         self->fDarkStays++;
         self->fReason = "LidClosed: stay dark";
+        /* 1.2.0: wait for the EC query's ACPI notifications, then decide whether to go back to sleep */
+        if (self->fTimer) { self->fPhase = 1; self->fTimer->setTimeoutMS(500); }
     }
     self->publish();
 }
@@ -364,6 +564,14 @@ void HPECWake::publish()
     hex(fPreQ, fPreN, fBuf, sizeof(fBuf)); setProperty("LastPreSleepQueries", fBuf);
     hex(fWakeQ, fWakeN, fBuf, sizeof(fBuf)); setProperty("LastWakeQueries", fBuf);
     snprintf(fBuf, sizeof(fBuf), "sts 0x%02x en 0x%02x", fWakeSts, fWakeEn); setProperty("LastWakeGpe", fBuf);
+    setProperty("ResleepEnabled", fResleepOn);
+    setProperty("ResleepMinPercent", (unsigned long long)fMinPct, 32);
+    setProperty("Resleeps", (unsigned long long)fResleeps, 32);
+    setProperty("LastResleep", fResleepWhy);
+    setProperty("LastBatteryPercent", (unsigned long long)(uint32_t)fPct, 32);
+    snprintf(fBuf, sizeof(fBuf), "BAT0 %d AC %d LID %d PWRB %d HIDD %d", (int)fNotifyTotal[0], (int)fNotifyTotal[1],
+             (int)fNotifyTotal[2], (int)fNotifyTotal[3], (int)fNotifyTotal[4]);
+    setProperty("NotifyTotals", fBuf);
 }
 
 IOReturn HPECWake::callPlatformFunction(const OSSymbol *f, bool w, void *p1, void *p2, void *p3, void *p4)
