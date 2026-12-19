@@ -32,7 +32,7 @@ public:
                                   void *p1, void *p2, void *p3, void *p4) override;
 private:
     static constexpr uint16_t kEcDataPort = 0x62, kEcCmdPort = 0x66;
-    static constexpr uint8_t kEcObf = 0x01, kEcIbf = 0x02, kEcSciEvt = 0x20, kEcCmdQuery = 0x80;
+    static constexpr uint8_t kEcObf = 0x01, kEcIbf = 0x02, kEcSciEvt = 0x20, kEcCmdQuery = 0x84;   /* ACPI QR_EC (0x80 is RD_EC) */
     static constexpr uint16_t kGpe0Sts6ePort = 0x186D;   /* FADT GPE0_BLK 0x1860 (len 32): GPE 0x6E = byte 13 bit 6 */
     static constexpr uint16_t kGpe0En6ePort = 0x187D;
     static constexpr uint8_t kGpe6eMask = 0x40;
