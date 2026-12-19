@@ -10,7 +10,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.1.0"
+#define HPECWAKE_VERSION "1.1.1"
 
 static HPECWake *gSelf = nullptr;
 
