@@ -10,7 +10,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.2.0"
+#define HPECWAKE_VERSION "1.2.1"
 
 static HPECWake *gSelf = nullptr;
 
@@ -51,10 +51,11 @@ static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_
         snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " (not started)");
     } else {
         snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " replays=%u last: %s | resleep %s minpct %d: cycles %u resleeps %u"
-                 " last '%s'; notify totals BAT0 %d AC %d LID %d PWRB %d HIDD %d",
+                 " last '%s'; notify totals BAT0 %d AC %d LID %d PWRB %d HIDD %d | qreplay %s %u last %s | sleepgate %s miss %u",
                  self->replayCount(), self->replayText(), self->fResleepOn ? "on" : "off", self->fMinPct,
                  self->cycles(), self->resleeps(), self->resleepWhy(), self->notifyTotal(0), self->notifyTotal(1),
-                 self->notifyTotal(2), self->notifyTotal(3), self->notifyTotal(4));
+                 self->notifyTotal(2), self->notifyTotal(3), self->notifyTotal(4), self->qReplayOn() ? "on" : "off",
+                 self->qReplays(), self->qReplayText(), self->sleepGateOn() ? "on" : "off", self->sleepGateMiss());
     }
     return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
@@ -369,6 +370,8 @@ bool HPECWake::start(IOService *provider)
     }
     if (fBootTimer && delay > 0) fBootTimer->setTimeoutMS((uint32_t)delay * 1000U);
     { int nr = 0; if (PE_parse_boot_argn("-hpecnoresleep", &nr, sizeof(nr))) fResleepOn = false; }
+    { int nr = 0; if (PE_parse_boot_argn("-hpecnoqreplay", &nr, sizeof(nr))) fQReplayOn = false; }
+    { int nr = 0; if (PE_parse_boot_argn("-hpecnosleepgate", &nr, sizeof(nr))) fSleepGateOn = false; }
     int mp = fMinPct;
     if (PE_parse_boot_argn("hpecwake_minpct", &mp, sizeof(mp)) && mp >= 5 && mp <= 100) fMinPct = mp;
     attachNotifiers();
@@ -450,7 +453,14 @@ void HPECWake::onSleep()
     }
     fArmed = (type == 7U);   /* S0ix / deep idle */
     if (!fArmed) return;
+    /* 1.2.1: let a running wake-timer action (ACPI _LID/_BST/_Qxx through the EC) finish before the raw-port drain.
+     * Bounded: if the gate is still held after 250 ms, go on as 1.2.0 did. */
     if (fTimer) fTimer->cancelTimeout();
+    if (fSleepGateOn) {
+        int i = 0;
+        for (; i < 50 && fTimerBusy; i++) IOSleep(5);
+        if (fTimerBusy) fSleepGateMiss++;
+    }
     fPhase = 0;
     fNotifyMask = 0; fBatMs = 0; fPct = -1; fAc = -1; fPolls = 0;
     fResleepWhy = "(pending)";
@@ -502,11 +512,40 @@ void HPECWake::onWake()
     if (fTimer) fTimer->setTimeoutMS(80);
 }
 
+/* 1.2.1: run the _Qxx methods of the AC (0x06) and battery (0x09) queries we drained on the raw ports (pre-sleep and
+ * at wake), once each, now that ACPI is back. Lid (0x0A) and power (0x30) are handled by the wake decision itself. */
+void HPECWake::replayDrainedQueries()
+{
+    bool want06 = false, want09 = false;
+    for (uint32_t i = 0; i < fPreN; i++) { want06 |= fPreQ[i] == 0x06; want09 |= fPreQ[i] == kQBattery; }
+    for (uint32_t i = 0; i < fWakeN; i++) { want06 |= fWakeQ[i] == 0x06; want09 |= fWakeQ[i] == kQBattery; }
+    if (!fQReplayOn || (!want06 && !want09)) return;
+    IOACPIPlatformDevice *ec = findEc();
+    if (!ec) { snprintf(fQReplayTxt, sizeof(fQReplayTxt), "EC0 not found"); return; }
+    IOReturn r6 = kIOReturnSuccess, r9 = kIOReturnSuccess;
+    if (want06) r6 = ec->evaluateObject("_Q06");
+    if (want09) r9 = ec->evaluateObject("_Q09");
+    fQReplays++;
+    snprintf(fQReplayTxt, sizeof(fQReplayTxt), "%s%s r 0x%x 0x%x", want06 ? "Q06 " : "", want09 ? "Q09" : "",
+             (unsigned)r6, (unsigned)r9);
+    setProperty("LastQueryReplay", fQReplayTxt);
+    setProperty("QueryReplays", (unsigned long long)fQReplays, 32);
+}
+
 void HPECWake::timerFired(OSObject *owner, IOTimerEventSource *)
 {
     HPECWake *self = OSDynamicCast(HPECWake, owner);
     if (!self) return;
+    self->fTimerBusy = true;
+    self->timerBody();
+    self->fTimerBusy = false;
+}
+
+void HPECWake::timerBody()
+{
+    HPECWake *self = this;
     if (self->fPhase == 1) { self->resleepPoll(); return; }
+    if (self->fChecks == 0) self->replayDrainedQueries();   /* first timer run after this wake only */
     if (!self->fGpeFired) { self->fResleepWhy = "stay: not an EC wake"; self->logCycle(); self->publish(); return; }
     self->findLid();
     UInt32 lid = 1;
