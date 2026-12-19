@@ -15,6 +15,15 @@
  * of ECRI once EC multi-byte reads work (boot-arg hpecwake_replay=<s>, default 6, 0 = off), and offers
  * debug.hpecwake.replay (write 1 = ECRI tail, 2 = TM06 only (SW-SMI, no RAPL write), 3 = _Q06) and
  * debug.hpecwake.status.
+ *
+ * 1.2.0 (2026-12-16) battery-only EC wakes go straight back to sleep. On battery the HP EC raises _Q09
+ * (Notify BAT0 0x80) at every 1 % step of the charge; GPE 0x6E is the only EC wake GPE (lid _Q0A, power
+ * _Q30, AC _Q06 share it), so each step was a 8-40 s DarkWake (powerd "Wait for Device enumeration").
+ * The driver now listens to the ACPI notifications of BAT0/AC/LID/PWRB/HIDD (IOService general interest),
+ * and after an EC wake with the lid closed, a BAT0 notification and nothing else, on battery (AC._PSR 0)
+ * and above hpecwake_minpct (default 20 %, from BAT0._BST/_BIX), in a dark wake, it asks for sleep
+ * (receivePowerNotification(kIOPMSleepNow), the same demand sleep as the Apple menu). Off: boot-arg
+ * -hpecnoresleep, or sudo sysctl debug.hpecwake.resleep=0. Logs one "HPECWake: ecwake" line per EC wake.
  */
 #pragma once
 #include <IOKit/IOService.h>
@@ -36,7 +45,9 @@ private:
     static constexpr uint16_t kGpe0Sts6ePort = 0x186D;   /* FADT GPE0_BLK 0x1860 (len 32): GPE 0x6E = byte 13 bit 6 */
     static constexpr uint16_t kGpe0En6ePort = 0x187D;
     static constexpr uint8_t kGpe6eMask = 0x40;
-    static constexpr uint8_t kQLid = 0x0A, kQPower = 0x30;
+    static constexpr uint16_t kGpe0Sts23Port = 0x1864, kGpe0En23Port = 0x1874;   /* GPE 0x23 = byte 4 bit 3 (read only) */
+    static constexpr uint8_t kGpe23Mask = 0x08;
+    static constexpr uint8_t kQLid = 0x0A, kQPower = 0x30, kQBattery = 0x09;
     static constexpr uint32_t kActionPriority = 40000U;  /* sleep/quiesce after S0ixStandby (32768) */
     static constexpr uint32_t kWakePriority = 20000U;
     static constexpr uint32_t kMaxQ = 32;
@@ -50,6 +61,32 @@ private:
     static void timerFired(OSObject *owner, IOTimerEventSource *);
     void findLid();
     void publish();
+    /* 1.2.0: ACPI notification capture + battery-only fast re-sleep */
+    enum { kNBat0 = 0, kNAc, kNLid, kNPwrb, kNHidd, kNCount };
+    static IOReturn notifyHandler(void *target, void *ref, UInt32 type, IOService *prov, void *arg, vm_size_t sz);
+    IOACPIPlatformDevice *findNamed(const char *name);
+    void attachNotifiers();
+    void resleepPoll();
+    bool batteryPercent(int *pct, int *acOnline);
+    void logCycle();
+    IONotifier *fNotif[kNCount] = {};
+    IOACPIPlatformDevice *fNub[kNCount] = {};
+    volatile UInt32 fNotifyMask = 0;
+    volatile SInt32 fNotifyTotal[kNCount] = {};
+    UInt32 fNotifyLast[kNCount] = {};
+    volatile bool fSelfNotify = false;
+    uint64_t fSleepMs = 0, fWakeMs = 0, fBatMs = 0;
+    uint8_t fWakeSts23 = 0, fWakeEn23 = 0;
+    int fPhase = 0, fPct = -1, fAc = -1;
+    uint32_t fPolls = 0, fResleeps = 0;
+    const char *fResleepWhy = "(none)";
+public:
+    bool fResleepOn = true;
+    int fMinPct = 20;
+    const char *resleepWhy() const { return fResleepWhy; }
+    unsigned resleeps() const { return fResleeps; }
+    unsigned cycles() const { return fCycles; }
+    int notifyTotal(int i) const { return (i >= 0 && i < kNCount) ? (int)fNotifyTotal[i] : 0; }
 public:
     int runReplay(int mode);           /* called with the work loop gate held */
     int requestReplay(int mode);       /* any thread: runs runReplay on the work loop */
