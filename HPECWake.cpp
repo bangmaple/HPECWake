@@ -10,7 +10,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.2.2"
+#define HPECWAKE_VERSION "1.2.3"
 
 static HPECWake *gSelf = nullptr;
 
@@ -106,6 +106,7 @@ static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_
         size_t p = strlen(b);
         for (int i = 0; i < 4 && p + 16 < bsz; i++, p = strlen(b))
             snprintf(b + p, bsz - p, " | darkwake busy #%d %s", i, self->busySnap(i)[0] ? self->busySnap(i) : "-");
+        if (p + 80 < bsz) { char t[96]; self->btpStatus(t, sizeof(t)); snprintf(b + p, bsz - p, " | %s", t); }
     }
     int err = SYSCTL_OUT(req, b, strlen(b) + 1);
     IOFree(b, bsz);
@@ -304,7 +305,7 @@ void HPECWake::attachNotifiers()
 }
 
 /* Fresh values from ACPI (not the battery driver's cache, which may be stale in a dark wake). */
-bool HPECWake::batteryPercent(int *pct, int *acOnline)
+bool HPECWake::batteryPercent(int *pct, int *acOnline, uint64_t *remOut, uint64_t *fullOut)
 {
     *pct = -1; *acOnline = -1;
     UInt32 psr = 0;
@@ -334,6 +335,8 @@ bool HPECWake::batteryPercent(int *pct, int *acOnline)
     OSSafeReleaseNULL(bix);
     if (!ok || !full || full >= 0xFFFFFFFFULL || rem >= 0xFFFFFFFFULL || rem > full + full / 10U) return false;
     *pct = (int)((rem * 100ULL) / full);
+    if (remOut) *remOut = rem;
+    if (fullOut) *fullOut = full;
     return true;
 }
 
@@ -448,6 +451,9 @@ bool HPECWake::start(IOService *provider)
     setProperty("LidFound", fLid != nullptr);
     snprintf(fBuf, sizeof(fBuf), "0x%x", (unsigned)wc);
     setProperty("WakeCapabilitySet", fBuf);
+    { int bp = 0; if (PE_parse_boot_argn("hpecbtp", &bp, sizeof(bp)) && bp >= 1 && bp <= 50) fBtpPct = bp; }
+    if (fBtpPct) fPmNotifier = registerSleepWakeInterest(&HPECWake::pmHandler, this);
+    setProperty("BatteryTripPercent", (unsigned long long)fBtpPct, 32);
     publish();
     registerService();
     IOLog("HPECWake: " HPECWAKE_VERSION " started (wakeCap 0x%x, lid %d, boot replay in %d s)\n", (unsigned)wc, fLid != nullptr, delay);
@@ -468,6 +474,9 @@ void HPECWake::stop(IOService *provider)
     if (fWL && fTimer) { fTimer->cancelTimeout(); fWL->removeEventSource(fTimer); }
     if (fWL && fBusyTimer) { fBusyTimer->cancelTimeout(); fWL->removeEventSource(fBusyTimer); }
     for (int i = 0; i < kNCount; i++) if (fNotif[i]) { fNotif[i]->remove(); fNotif[i] = nullptr; }
+    if (fPmNotifier) { fPmNotifier->remove(); fPmNotifier = nullptr; }
+    if (fBtpSet && fNub[kNBat0]) { OSNumber *z = OSNumber::withNumber(0ULL, 32); OSObject *a[1] = {z};
+        if (z) { fNub[kNBat0]->evaluateObject("_BTP", nullptr, a, 1); z->release(); } fBtpSet = 0; }
     super::stop(provider);
 }
 
@@ -578,6 +587,41 @@ void HPECWake::onWake()
         for (int i = 0; i < 4; i++) fBusySnap[i][0] = 0;
         fBusyTimer->setTimeoutMS(2000);
     }
+}
+
+/* 1.2.3: thread context (system sleep/wake interest), ACPI available. HP's _BTP = EC0.BTTP: BRC = mWh * 1000 / BDV,
+ * the same call Windows' battery driver makes. Battery only; cleared (_BTP 0) on every wake. */
+IOReturn HPECWake::pmHandler(void *target, void *, UInt32 msg, IOService *, void *arg, vm_size_t)
+{
+    HPECWake *self = static_cast<HPECWake *>(target);
+    sleepWakeNote *note = static_cast<sleepWakeNote *>(arg);
+    if (msg != kIOMessageSystemWillSleep && msg != kIOMessageSystemHasPoweredOn && msg != kIOMessageCanSystemSleep)
+        return kIOReturnUnsupported;
+    if (self && self->fBtpPct && self->fNub[kNBat0] && msg != kIOMessageCanSystemSleep) {
+        uint64_t trip = 0;
+        if (msg == kIOMessageSystemWillSleep) {
+            int pct = -1, ac = -1; uint64_t rem = 0, full = 0;
+            if (self->batteryPercent(&pct, &ac, &rem, &full) && ac == 0) {
+                const uint64_t step = full * (uint64_t)self->fBtpPct / 100ULL, floor = full / 20ULL;   /* never below 5 % */
+                trip = rem > step + floor ? rem - step : floor;
+                if (trip >= rem) trip = 0;
+            }
+        }
+        if (trip || self->fBtpSet) {
+            OSNumber *n = OSNumber::withNumber(trip, 32);
+            OSObject *a[1] = {n};
+            const IOReturn r = n ? self->fNub[kNBat0]->evaluateObject("_BTP", nullptr, a, 1) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(n);
+            self->fBtpRc = r;
+            if (r == kIOReturnSuccess) { self->fBtpSet = (uint32_t)trip; if (trip) self->fBtpSets++; }
+            else self->fBtpErr++;
+        }
+    }
+    if (note && (msg == kIOMessageSystemWillSleep || msg == kIOMessageCanSystemSleep)) {
+        note->returnValue = 0;
+        acknowledgeSleepWakeNotification(note->powerRef);
+    }
+    return kIOReturnSuccess;
 }
 
 void HPECWake::busyTimerFired(OSObject *owner, IOTimerEventSource *)
