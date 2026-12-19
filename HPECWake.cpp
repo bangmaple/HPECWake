@@ -10,7 +10,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.2.1"
+#define HPECWAKE_VERSION "1.2.2"
 
 static HPECWake *gSelf = nullptr;
 
@@ -43,21 +43,73 @@ static int hpecwakeReplaySysctl(struct sysctl_oid *oidp, void *, int, struct sys
     return self->requestReplay(v) < 0 ? EIO : 0;
 }
 
+/* 1.2.2: "root N: leaf(Class)=busy ..." = services that are busy while none of their children is (the ones the
+ * registry waits for). Registry walk only: no hardware access. */
+uint32_t HPECWake::busyScan(char *out, size_t sz)
+{
+    IOService *root = IOService::getServiceRoot();
+    const uint32_t rb = root ? root->getBusyState() : 0;
+    size_t p = (size_t)snprintf(out, sz, "root %u", rb);
+    if (!rb) return 0;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+    if (!it) return rb;
+    uint32_t leaves = 0;
+    while (IORegistryEntry *e = it->getNextObject()) {
+        IOService *s = OSDynamicCast(IOService, e);
+        if (!s || !s->getBusyState()) continue;
+        bool childBusy = false;
+        if (OSIterator *ci = s->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = ci->getNextObject()) {
+                IOService *c = OSDynamicCast(IOService, o);
+                if (c && c->getBusyState()) { childBusy = true; break; }
+            }
+            ci->release();
+        }
+        if (childBusy) continue;
+        leaves++;
+        if (p + 64 < sz)
+            p += (size_t)snprintf(out + p, sz - p, "%s %s(%s)=%u", leaves == 1 ? ":" : "", s->getName(),
+                                  s->getMetaClass()->getClassName(), s->getBusyState());
+    }
+    if (!it->isValid() && p + 12 < sz) snprintf(out + p, sz - p, " (changed)");
+    it->release();
+    return rb;
+}
+
+/* debug.hpecwake.busy: live scan (read only) */
+static int hpecwakeBusySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const size_t sz = 1024;
+    char *b = (char *)IOMalloc(sz);
+    if (!b) return ENOMEM;
+    HPECWake::busyScan(b, sz);
+    int err = SYSCTL_OUT(req, b, strlen(b) + 1);
+    IOFree(b, sz);
+    return err;
+}
+
 static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char b[640];
+    const size_t bsz = 1600;
+    char *b = (char *)IOMalloc(bsz);   /* 1.2.2: too big for the stack (-Wframe-larger-than=1024) */
+    if (!b) return ENOMEM;
     HPECWake *self = gSelf;
     if (!self) {
-        snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " (not started)");
+        snprintf(b, bsz, "v" HPECWAKE_VERSION " (not started)");
     } else {
-        snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " replays=%u last: %s | resleep %s minpct %d: cycles %u resleeps %u"
+        snprintf(b, bsz, "v" HPECWAKE_VERSION " replays=%u last: %s | resleep %s minpct %d: cycles %u resleeps %u"
                  " last '%s'; notify totals BAT0 %d AC %d LID %d PWRB %d HIDD %d | qreplay %s %u last %s | sleepgate %s miss %u",
                  self->replayCount(), self->replayText(), self->fResleepOn ? "on" : "off", self->fMinPct,
                  self->cycles(), self->resleeps(), self->resleepWhy(), self->notifyTotal(0), self->notifyTotal(1),
                  self->notifyTotal(2), self->notifyTotal(3), self->notifyTotal(4), self->qReplayOn() ? "on" : "off",
                  self->qReplays(), self->qReplayText(), self->sleepGateOn() ? "on" : "off", self->sleepGateMiss());
+        size_t p = strlen(b);
+        for (int i = 0; i < 4 && p + 16 < bsz; i++, p = strlen(b))
+            snprintf(b + p, bsz - p, " | darkwake busy #%d %s", i, self->busySnap(i)[0] ? self->busySnap(i) : "-");
     }
-    return SYSCTL_OUT(req, b, strlen(b) + 1);
+    int err = SYSCTL_OUT(req, b, strlen(b) + 1);
+    IOFree(b, bsz);
+    return err;
 }
 
 /* debug.hpecwake.resleep: 1 = battery-only EC wakes go back to sleep (default), 0 = off (log only). Root only. */
@@ -79,6 +131,8 @@ SYSCTL_PROC(_debug_hpecwake, OID_AUTO, replay, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             hpecwakeReplaySysctl, "I", "write 1 = ECRI tail, 2 = TM06 (SW-SMI only), 3 = _Q06; read = count");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             hpecwakeStatusSysctl, "A", "last replay result");
+SYSCTL_PROC(_debug_hpecwake, OID_AUTO, busy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            hpecwakeBusySysctl, "A", "IOKit services busy right now (leaf view)");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, resleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             hpecwakeResleepSysctl, "I", "1 = battery-only EC wakes go back to sleep, 0 = off");
 
@@ -360,6 +414,8 @@ bool HPECWake::start(IOService *provider)
     if (fWL) {
         fTimer = IOTimerEventSource::timerEventSource(this, &HPECWake::timerFired);
         if (fTimer && fWL->addEventSource(fTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fTimer);
+        fBusyTimer = IOTimerEventSource::timerEventSource(this, &HPECWake::busyTimerFired);
+        if (fBusyTimer && fWL->addEventSource(fBusyTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fBusyTimer);
         fBootTimer = IOTimerEventSource::timerEventSource(this, &HPECWake::bootTimerFired);
         if (fBootTimer && fWL->addEventSource(fBootTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fBootTimer);
     }
@@ -372,6 +428,7 @@ bool HPECWake::start(IOService *provider)
     { int nr = 0; if (PE_parse_boot_argn("-hpecnoresleep", &nr, sizeof(nr))) fResleepOn = false; }
     { int nr = 0; if (PE_parse_boot_argn("-hpecnoqreplay", &nr, sizeof(nr))) fQReplayOn = false; }
     { int nr = 0; if (PE_parse_boot_argn("-hpecnosleepgate", &nr, sizeof(nr))) fSleepGateOn = false; }
+    { int nr = 0; if (PE_parse_boot_argn("-hpecnobusy", &nr, sizeof(nr))) fBusyOn = false; }
     int mp = fMinPct;
     if (PE_parse_boot_argn("hpecwake_minpct", &mp, sizeof(mp)) && mp >= 5 && mp <= 100) fMinPct = mp;
     attachNotifiers();
@@ -382,6 +439,7 @@ bool HPECWake::start(IOService *provider)
     sysctl_register_oid(&sysctl__debug_hpecwake_replay);
     sysctl_register_oid(&sysctl__debug_hpecwake_status);
     sysctl_register_oid(&sysctl__debug_hpecwake_resleep);
+    sysctl_register_oid(&sysctl__debug_hpecwake_busy);
     setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformWakeAction", (unsigned long long)kWakePriority, 32);
@@ -401,12 +459,14 @@ void HPECWake::stop(IOService *provider)
     if (gSelf == this) {
         sysctl_unregister_oid(&sysctl__debug_hpecwake_status);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_resleep);
+        sysctl_unregister_oid(&sysctl__debug_hpecwake_busy);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_replay);
         sysctl_unregister_oid(&sysctl__debug_hpecwake);
         gSelf = nullptr;
     }
     if (fWL && fBootTimer) { fBootTimer->cancelTimeout(); fWL->removeEventSource(fBootTimer); }
     if (fWL && fTimer) { fTimer->cancelTimeout(); fWL->removeEventSource(fTimer); }
+    if (fWL && fBusyTimer) { fBusyTimer->cancelTimeout(); fWL->removeEventSource(fBusyTimer); }
     for (int i = 0; i < kNCount; i++) if (fNotif[i]) { fNotif[i]->remove(); fNotif[i] = nullptr; }
     super::stop(provider);
 }
@@ -415,6 +475,7 @@ void HPECWake::free()
 {
     OSSafeReleaseNULL(fTimer);
     OSSafeReleaseNULL(fBootTimer);
+    OSSafeReleaseNULL(fBusyTimer);
     OSSafeReleaseNULL(fEc);
     OSSafeReleaseNULL(fWL);
     OSSafeReleaseNULL(fLid);
@@ -456,6 +517,7 @@ void HPECWake::onSleep()
     /* 1.2.1: let a running wake-timer action (ACPI _LID/_BST/_Qxx through the EC) finish before the raw-port drain.
      * Bounded: if the gate is still held after 250 ms, go on as 1.2.0 did. */
     if (fTimer) fTimer->cancelTimeout();
+    if (fBusyTimer) fBusyTimer->cancelTimeout();
     if (fSleepGateOn) {
         int i = 0;
         for (; i < 50 && fTimerBusy; i++) IOSleep(5);
@@ -510,6 +572,45 @@ void HPECWake::onWake()
     }
     /* ACPI is back once the platform wake actions are done: decide from a timer */
     if (fTimer) fTimer->setTimeoutMS(80);
+    /* 1.2.2: busy snapshots at +2, +8, +20, +40 s while the wake stays dark */
+    if (fBusyOn && fBusyTimer) {
+        fBusyStep = 0; fBusyRootMax = 0; fBusyWakeMs = fWakeMs;
+        for (int i = 0; i < 4; i++) fBusySnap[i][0] = 0;
+        fBusyTimer->setTimeoutMS(2000);
+    }
+}
+
+void HPECWake::busyTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    static const uint32_t kNextMs[4] = {6000U, 12000U, 20000U, 0U};
+    HPECWake *self = OSDynamicCast(HPECWake, owner);
+    if (!self || self->fBusyStep >= 4) return;
+    uint32_t caps = 0xFFFFFFFFU;
+    if (IOPMrootDomain *pm = getPMRootDomain()) {
+        OSNumber *c = OSDynamicCast(OSNumber, pm->copyProperty("System Capabilities"));
+        if (c) caps = c->unsigned32BitValue();
+        OSSafeReleaseNULL(c);
+    }
+    char *snap = self->fBusySnap[self->fBusyStep];
+    const uint64_t at = (uptimeMs() - self->fBusyWakeMs) / 1000ULL;
+    if (caps != 0xFFFFFFFFU && (caps & kIOPMSystemCapabilityGraphics)) {
+        snprintf(snap, sizeof(self->fBusySnap[0]), "+%llus full wake (not sampled)", at);
+        self->fBusyStep = 4;
+    } else {
+        char b[180];
+        const uint32_t rb = busyScan(b, sizeof(b));
+        if (rb > self->fBusyRootMax) self->fBusyRootMax = rb;
+        snprintf(snap, sizeof(self->fBusySnap[0]), "+%llus %s", at, b);
+        IOLog("HPECWake: darkwake busy %s\n", snap);
+        const uint32_t next = kNextMs[self->fBusyStep++];
+        if (next && self->fBusyTimer) self->fBusyTimer->setTimeoutMS(next);
+    }
+    if (OSArray *a = OSArray::withCapacity(4)) {
+        for (int i = 0; i < 4; i++)
+            if (self->fBusySnap[i][0]) if (OSString *str = OSString::withCString(self->fBusySnap[i])) { a->setObject(str); str->release(); }
+        self->setProperty("LastDarkWakeBusy", a);
+        a->release();
+    }
 }
 
 /* 1.2.1: run the _Qxx methods of the AC (0x06) and battery (0x09) queries we drained on the raw ports (pre-sleep and
