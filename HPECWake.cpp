@@ -10,9 +10,13 @@
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
 
-#define HPECWAKE_VERSION "1.2.3"
+#define HPECWAKE_VERSION "1.2.4"
 
 static HPECWake *gSelf = nullptr;
+/* 1.2.4: power-button state provider (see HPECWake::powerButtonState) */
+static const OSSymbol *gPbsSym = nullptr;
+static volatile uint32_t gPbsQueries = 0, gPbsDown = 0, gPbsErrors = 0;
+
 
 static uint64_t rdmsr64safe(uint32_t msr)
 {
@@ -88,6 +92,41 @@ static int hpecwakeBusySysctl(struct sysctl_oid *, void *, int, struct sysctl_re
     return err;
 }
 
+/* 1.2.3d1, debug.hpecwake.buttons (read only, thread context): the values EC0._Q30 (power key press) tests, and its
+ * breadcrumbs \EA14 (0x30000000 on entry, | 1 once PWPR ran) / \EA15 (_Q31, release). For the power key that does nothing. */
+static int hpecwakeButtonsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const size_t sz = 512;
+    char *b = (char *)IOMalloc(sz);
+    if (!b) return ENOMEM;
+    if (gSelf) gSelf->buttonsScan(b, sz); else snprintf(b, sz, "not started");
+    int err = SYSCTL_OUT(req, b, strlen(b) + 1);
+    IOFree(b, sz);
+    return err;
+}
+
+void HPECWake::buttonsScan(char *out, size_t sz)
+{
+    IOACPIPlatformDevice *ec = findEc();
+    if (!ec) { snprintf(out, sz, "EC0 not found"); return; }
+    /* single-segment names resolve upward from EC0 (ACPI scope search): EA14/EA15/PB1E/OSYS live in the root scope */
+    struct Item { IOACPIPlatformDevice *dev; const char *label, *name; };
+    const Item items[] = {
+        { ec, "EA14", "EA14" }, { ec, "EA15", "EA15" }, { ec, "VBDS", "VBDS" }, { ec, "EC23", "EC23" },
+        { ec, "PTEN", "PTEN" }, { ec, "ECRG", "ECRG" }, { ec, "G460", "G460" }, { ec, "PB1E", "PB1E" }, { ec, "OSYS", "OSYS" },
+        { fNub[kNPwrb], "PWRB.UPPS", "UPPS" }, { fNub[kNPwrb], "PWRB.PBST", "PBST" }, { fNub[kNHidd], "HIDD.BTLD", "BTLD" },
+    };
+    size_t n = (size_t)snprintf(out, sz, "pbs queries %u down %u errors %u | ", gPbsQueries, gPbsDown, gPbsErrors);
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]) && n < sz; i++) {
+        UInt32 v = 0;
+        IOReturn r = items[i].dev ? items[i].dev->evaluateInteger(items[i].name, &v) : kIOReturnNotFound;
+        int k = (r == kIOReturnSuccess) ? snprintf(out + n, sz - n, "%s%s=0x%x", i ? " " : "", items[i].label, (unsigned)v)
+                                        : snprintf(out + n, sz - n, "%s%s=err0x%x", i ? " " : "", items[i].label, (unsigned)r);
+        if (k < 0) break;
+        n += (size_t)k;
+    }
+}
+
 static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     const size_t bsz = 1600;
@@ -132,6 +171,8 @@ SYSCTL_PROC(_debug_hpecwake, OID_AUTO, replay, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             hpecwakeReplaySysctl, "I", "write 1 = ECRI tail, 2 = TM06 (SW-SMI only), 3 = _Q06; read = count");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             hpecwakeStatusSysctl, "A", "last replay result");
+SYSCTL_PROC(_debug_hpecwake, OID_AUTO, buttons, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            hpecwakeButtonsSysctl, "A", "power key: _Q30 inputs and EA14/EA15 breadcrumbs");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, busy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             hpecwakeBusySysctl, "A", "IOKit services busy right now (leaf view)");
 SYSCTL_PROC(_debug_hpecwake, OID_AUTO, resleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -407,6 +448,27 @@ void HPECWake::resleepPoll()
     publish();
 }
 
+/*
+ * 1.2.4: power key sleeps the Mac. AppleACPIButton (26.7.3, disassembled) turns Notify(PWRB, 0x80) into power-key down and,
+ * every 10 ms, asks the IOResources provider "IOPlatformPowerButtonState" (callPlatformFunction, UInt32 *state) whether the
+ * button is still down; with no provider it sends key up on the first tick, 25 ms after down, which loginwindow drops as a
+ * bounce ("released in 0.024 ... less than 0.35, IGNORING"). The HP EC reports the live state in EC0.VBPS bit 0 (the bit
+ * _Q30/_Q31 test), so HPECWake is that provider. Thread context (AppleACPIButton's timer on its work loop).
+ */
+
+IOReturn HPECWake::powerButtonState(void *param1)
+{
+    if (!param1) return kIOReturnBadArgument;
+    IOACPIPlatformDevice *ec = findEc();
+    UInt32 v = 0;
+    IOReturn r = ec ? ec->evaluateInteger("VBPS", &v) : kIOReturnNotReady;
+    OSIncrementAtomic((volatile SInt32 *)&gPbsQueries);
+    if (r != kIOReturnSuccess) { OSIncrementAtomic((volatile SInt32 *)&gPbsErrors); return r; }
+    *(UInt32 *)param1 = v & 1;
+    if (v & 1) OSIncrementAtomic((volatile SInt32 *)&gPbsDown);
+    return kIOReturnSuccess;
+}
+
 bool HPECWake::start(IOService *provider)
 {
     if (!super::start(provider)) return false;
@@ -443,6 +505,7 @@ bool HPECWake::start(IOService *provider)
     sysctl_register_oid(&sysctl__debug_hpecwake_status);
     sysctl_register_oid(&sysctl__debug_hpecwake_resleep);
     sysctl_register_oid(&sysctl__debug_hpecwake_busy);
+    sysctl_register_oid(&sysctl__debug_hpecwake_buttons);
     setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformWakeAction", (unsigned long long)kWakePriority, 32);
@@ -456,6 +519,9 @@ bool HPECWake::start(IOService *provider)
     setProperty("BatteryTripPercent", (unsigned long long)fBtpPct, 32);
     publish();
     registerService();
+    gPbsSym = OSSymbol::withCString("IOPlatformPowerButtonState");
+    if (gPbsSym && findEc()) publishResource(gPbsSym, this);
+    setProperty("PowerButtonStateProvider", gPbsSym && findEc() ? "published (EC0.VBPS bit 0)" : "not published (no EC0)");
     IOLog("HPECWake: " HPECWAKE_VERSION " started (wakeCap 0x%x, lid %d, boot replay in %d s)\n", (unsigned)wc, fLid != nullptr, delay);
     return true;
 }
@@ -465,6 +531,7 @@ void HPECWake::stop(IOService *provider)
     if (gSelf == this) {
         sysctl_unregister_oid(&sysctl__debug_hpecwake_status);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_resleep);
+        sysctl_unregister_oid(&sysctl__debug_hpecwake_buttons);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_busy);
         sysctl_unregister_oid(&sysctl__debug_hpecwake_replay);
         sysctl_unregister_oid(&sysctl__debug_hpecwake);
@@ -761,6 +828,7 @@ void HPECWake::publish()
 IOReturn HPECWake::callPlatformFunction(const OSSymbol *f, bool w, void *p1, void *p2, void *p3, void *p4)
 {
     if (f) {
+        if (gPbsSym && f == gPbsSym) return powerButtonState(p1);
         if (f->isEqualTo("IOPlatformSleepAction")) { onSleep(); return kIOReturnSuccess; }
         if (f->isEqualTo("IOPlatformQuiesceAction")) { onQuiesce(); return kIOReturnSuccess; }
         if (f->isEqualTo("IOPlatformActiveAction")) { onActive(); return kIOReturnSuccess; }
