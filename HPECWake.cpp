@@ -3,9 +3,161 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/acpi/IOACPITypes.h>
 #include <libkern/libkern.h>
+#include <kern/clock.h>
+#include <sys/sysctl.h>
+#include <pexpert/pexpert.h>
 
 #define super IOService
 OSDefineMetaClassAndStructors(HPECWake, IOService)
+
+#define HPECWAKE_VERSION "1.1.0"
+
+static HPECWake *gSelf = nullptr;
+
+static uint64_t rdmsr64safe(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t uptimeMs()
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ULL;
+}
+
+/* debug.hpecwake.replay: read = replays done; write 1 = ECRI tail (ITLB, SBTN, PRIT), 2 = \_SB.PC00.TM06 only
+ * (PT04 -> GSWS SW-SMI, no RAPL write), 3 = EC0._Q06 (what an AC replug runs). Root only. */
+static int hpecwakeReplaySysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    HPECWake *self = gSelf;
+    int v = self ? (int)self->replayCount() : -1;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == USER_ADDR_NULL)
+        return err;
+    if (!self || v < 1 || v > 3)
+        return EINVAL;
+    return self->requestReplay(v) < 0 ? EIO : 0;
+}
+
+static int hpecwakeStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char b[400];
+    HPECWake *self = gSelf;
+    snprintf(b, sizeof(b), "v" HPECWAKE_VERSION " replays=%u last: %s", self ? self->replayCount() : 0,
+             self ? self->replayText() : "(not started)");
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+
+SYSCTL_NODE(_debug, OID_AUTO, hpecwake, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "HPECWake: EC wake filter + ECRI boot replay");
+SYSCTL_PROC(_debug_hpecwake, OID_AUTO, replay, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            hpecwakeReplaySysctl, "I", "write 1 = ECRI tail, 2 = TM06 (SW-SMI only), 3 = _Q06; read = count");
+SYSCTL_PROC(_debug_hpecwake, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            hpecwakeStatusSysctl, "A", "last replay result");
+
+IOACPIPlatformDevice *HPECWake::findEc()
+{
+    if (fEc) return fEc;
+    /* EC0 is ECWK's sibling under \_SB.PC00.LPCB */
+    IORegistryEntry *parent = fAcpi ? fAcpi->getParentEntry(gIOACPIPlane) : nullptr;
+    OSIterator *it = parent ? parent->getChildIterator(gIOACPIPlane) : nullptr;
+    if (!it) return nullptr;
+    while (OSObject *o = it->getNextObject()) {
+        IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+        const char *n = e ? e->getName(gIOACPIPlane) : nullptr;
+        if (n && (!strcmp(n, "EC0") || !strcmp(n, "EC0_"))) {
+            if (auto *d = OSDynamicCast(IOACPIPlatformDevice, e)) { d->retain(); fEc = d; break; }
+        }
+    }
+    it->release();
+    return fEc;
+}
+
+/* Returns 0 done, 1 = EC multi-byte reads not working yet (retry), -1 = error. Work loop gate held. */
+int HPECWake::runReplay(int mode)
+{
+    IOACPIPlatformDevice *ec = findEc();
+    uint64_t t = uptimeMs();
+    if (!ec) {
+        snprintf(fReplayTxt, sizeof(fReplayTxt), "mode %d at %llu ms: EC0 not found", mode, t);
+        setProperty("LastReplay", fReplayTxt);
+        return -1;
+    }
+    uint64_t lr0 = rdmsr64safe(0x64F);
+    IOReturn r1 = kIOReturnSuccess, r2 = kIOReturnSuccess, r3 = kIOReturnSuccess, r4 = kIOReturnSuccess;
+    UInt32 bap = 0;
+    const char *what = "?";
+    int ret = 0;
+    if (mode == 1) {
+        what = "ECRI tail ITLB/GBAP/SBTN/PRIT";
+        r1 = ec->evaluateObject("ITLB");
+        if (r1 != kIOReturnSuccess) {
+            ret = 1;
+        } else {
+            r2 = ec->evaluateInteger("GBAP", &bap);
+            if (r2 == kIOReturnSuccess) {
+                OSNumber *a = OSNumber::withNumber((unsigned long long)bap, 32);
+                OSNumber *b = OSNumber::withNumber(0x81ULL, 32);
+                OSObject *pr[2] = { a, b };
+                r3 = (a && b) ? ec->evaluateObject("SBTN", nullptr, pr, 2) : kIOReturnNoMemory;
+                OSSafeReleaseNULL(a);
+                OSSafeReleaseNULL(b);
+            }
+            r4 = ec->evaluateObject("PRIT");
+            if (r4 != kIOReturnSuccess) ret = -1;
+        }
+    } else if (mode == 2) {
+        what = "PC00.TM06 (PT04 -> GSWS)";
+        IORegistryEntry *lpcb = ec->getParentEntry(gIOACPIPlane);
+        IOACPIPlatformDevice *pc00 = lpcb ? OSDynamicCast(IOACPIPlatformDevice, lpcb->getParentEntry(gIOACPIPlane)) : nullptr;
+        const char *pn = pc00 ? pc00->getName(gIOACPIPlane) : nullptr;
+        if (pc00 && pn && !strncmp(pn, "PC00", 4)) r1 = pc00->evaluateObject("TM06");
+        else r1 = kIOReturnNotFound;
+        if (r1 != kIOReturnSuccess) ret = -1;
+    } else {
+        what = "EC0._Q06";
+        r1 = ec->evaluateObject("_Q06");
+        if (r1 != kIOReturnSuccess) ret = -1;
+    }
+    uint64_t lr1 = rdmsr64safe(0x64F);
+    if (ret != 1) fReplays++;
+    snprintf(fReplayTxt, sizeof(fReplayTxt),
+             "#%u mode %d %s at %llu ms (%llu ms): r 0x%x 0x%x(bap %u) 0x%x 0x%x; 64F 0x%llx -> 0x%llx%s",
+             fReplays, mode, what, t, uptimeMs() - t, (unsigned)r1, (unsigned)r2, (unsigned)bap, (unsigned)r3,
+             (unsigned)r4, lr0, lr1, ret == 1 ? " (EC not ready, retry)" : "");
+    setProperty("LastReplay", fReplayTxt);
+    setProperty("Replays", (unsigned long long)fReplays, 32);
+    IOLog("HPECWake: replay %s\n", fReplayTxt);
+    return ret;
+}
+
+IOReturn HPECWake::replayAction(OSObject *owner, void *mode, void *res, void *, void *)
+{
+    HPECWake *self = OSDynamicCast(HPECWake, owner);
+    int r = self ? self->runReplay((int)(uintptr_t)mode) : -1;
+    if (res) *(int *)res = r;
+    return kIOReturnSuccess;
+}
+
+int HPECWake::requestReplay(int mode)
+{
+    int r = -1;
+    if (!fWL) return -1;
+    fWL->runAction(&HPECWake::replayAction, this, (void *)(uintptr_t)mode, &r);
+    return r;
+}
+
+void HPECWake::bootTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    HPECWake *self = OSDynamicCast(HPECWake, owner);
+    if (!self) return;
+    self->fBootTries++;
+    if (self->runReplay(1) == 1 && self->fBootTries < 15 && self->fBootTimer)
+        self->fBootTimer->setTimeoutMS(2000);
+}
 
 void HPECWake::findLid()
 {
@@ -32,23 +184,44 @@ bool HPECWake::start(IOService *provider)
     if (fWL) {
         fTimer = IOTimerEventSource::timerEventSource(this, &HPECWake::timerFired);
         if (fTimer && fWL->addEventSource(fTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fTimer);
+        fBootTimer = IOTimerEventSource::timerEventSource(this, &HPECWake::bootTimerFired);
+        if (fBootTimer && fWL->addEventSource(fBootTimer) != kIOReturnSuccess) OSSafeReleaseNULL(fBootTimer);
     }
+    int delay = 6;
+    if (PE_parse_boot_argn("hpecwake_replay", &delay, sizeof(delay))) {
+        if (delay < 0) delay = 0;
+        if (delay > 600) delay = 600;
+    }
+    if (fBootTimer && delay > 0) fBootTimer->setTimeoutMS((uint32_t)delay * 1000U);
+    setProperty("BootReplayDelay", (unsigned long long)delay, 32);
+    setProperty("LastReplay", fReplayTxt);
+    gSelf = this;
+    sysctl_register_oid(&sysctl__debug_hpecwake);
+    sysctl_register_oid(&sysctl__debug_hpecwake_replay);
+    sysctl_register_oid(&sysctl__debug_hpecwake_status);
     setProperty("IOPlatformSleepAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
     setProperty("IOPlatformWakeAction", (unsigned long long)kWakePriority, 32);
     setProperty("IOPlatformActiveAction", (unsigned long long)kWakePriority, 32);
-    setProperty("Version", "1.0.0");
+    setProperty("Version", HPECWAKE_VERSION);
     setProperty("LidFound", fLid != nullptr);
     snprintf(fBuf, sizeof(fBuf), "0x%x", (unsigned)wc);
     setProperty("WakeCapabilitySet", fBuf);
     publish();
     registerService();
-    IOLog("HPECWake: 1.0.0 started (wakeCap 0x%x, lid %d)\n", (unsigned)wc, fLid != nullptr);
+    IOLog("HPECWake: " HPECWAKE_VERSION " started (wakeCap 0x%x, lid %d, boot replay in %d s)\n", (unsigned)wc, fLid != nullptr, delay);
     return true;
 }
 
 void HPECWake::stop(IOService *provider)
 {
+    if (gSelf == this) {
+        sysctl_unregister_oid(&sysctl__debug_hpecwake_status);
+        sysctl_unregister_oid(&sysctl__debug_hpecwake_replay);
+        sysctl_unregister_oid(&sysctl__debug_hpecwake);
+        gSelf = nullptr;
+    }
+    if (fWL && fBootTimer) { fBootTimer->cancelTimeout(); fWL->removeEventSource(fBootTimer); }
     if (fWL && fTimer) { fTimer->cancelTimeout(); fWL->removeEventSource(fTimer); }
     super::stop(provider);
 }
@@ -56,6 +229,8 @@ void HPECWake::stop(IOService *provider)
 void HPECWake::free()
 {
     OSSafeReleaseNULL(fTimer);
+    OSSafeReleaseNULL(fBootTimer);
+    OSSafeReleaseNULL(fEc);
     OSSafeReleaseNULL(fWL);
     OSSafeReleaseNULL(fLid);
     super::free();
